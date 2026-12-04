@@ -11,7 +11,7 @@ from typing import Literal
 from uuid import UUID, uuid4
 
 from fastapi import Depends, FastAPI, Header, HTTPException
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, model_validator
 from fastapi.exceptions import RequestValidationError
 from fastapi.responses import JSONResponse
 from threading import Lock
@@ -19,7 +19,7 @@ from collections import deque
 from fastapi import Request
 from sqlalchemy import String, Integer, Float, ForeignKey, BigInteger, create_engine, select, update, delete, UniqueConstraint
 from sqlalchemy.exc import IntegrityError
-from sqlalchemy.orm import DeclarativeBase, Mapped, mapped_column, sessionmaker
+from sqlalchemy.orm import DeclarativeBase, Mapped, mapped_column, sessionmaker, relationship
 
 PLACES = [
     ("Красная площадь", 55.7539, 37.6204),
@@ -36,11 +36,26 @@ def utcnow():
 def rnd(x):
     return math.floor(x + 0.5)
 
+class Point(BaseModel):
+    name: str = Field(min_length=1,max_length=400)
+    latitude: float = Field(ge=-90,le=90,allow_inf_nan=False)
+    longitude: float = Field(ge=-180,le=180,allow_inf_nan=False)
+
 class RideInput(BaseModel):
-    from_id: int = Field(ge=0, le=4, strict=True)
-    to_id: int = Field(ge=0, le=4, strict=True)
+    from_id: int | None = Field(default=None,ge=0,le=4,strict=True)
+    to_id: int | None = Field(default=None,ge=0,le=4,strict=True)
+    pickup: Point | None = None
+    destination: Point | None = None
     tariff: int = Field(ge=0, le=2, strict=True)
     coin: Literal["USDT","USDC","TON"] = "USDT"
+
+    @model_validator(mode="after")
+    def validate_route(self):
+        legacy=self.from_id is not None and self.to_id is not None and self.pickup is None and self.destination is None
+        custom=self.from_id is None and self.to_id is None and self.pickup is not None and self.destination is not None
+        if not (legacy or custom):
+            raise ValueError("Provide two points or two demo IDs")
+        return self
 
 class OrderInput(RideInput):
     request_id: UUID
@@ -49,14 +64,23 @@ class Transition(BaseModel):
     expected_step: int = Field(ge=0, le=3, strict=True)
     action: Literal["advance","cancel"]
 
+def demo_point(i):
+    n,lat,lon=PLACES[i]
+    return Point(name=n,latitude=lat,longitude=lon)
+
+def route_points(data):
+    return (data.pickup,data.destination) if data.pickup is not None else (demo_point(data.from_id),demo_point(data.to_id))
+
 def quote(data: RideInput):
-    if data.from_id == data.to_id:
-        raise HTTPException(422, "Pickup and destination must differ")
-    _, lat1, lon1 = PLACES[data.from_id]
-    _, lat2, lon2 = PLACES[data.to_id]
+    p,d=route_points(data)
+    lat1,lon1=p.latitude,p.longitude
+    lat2,lon2=d.latitude,d.longitude
     a,b = map(math.radians, [lat1,lat2])
     h = math.sin((b-a)/2)**2 + math.cos(a)*math.cos(b)*math.sin(math.radians(lon2-lon1)/2)**2
-    km = max(1.0, rnd(6371*2*math.asin(math.sqrt(min(1,h)))*1.3*10)/10)
+    direct=6371*2*math.asin(math.sqrt(min(1,h)))
+    if direct<0.02 or direct>150:
+        raise HTTPException(422,"Trip must be between 20 m and 150 km straight-line distance (demo)")
+    km = max(1.0, rnd(direct*1.3*10)/10)
     name,base,rate = TARIFFS[data.tariff]
     rub = rnd(base+rate*km)
     fee = rnd(rub*0.1)
@@ -134,10 +158,30 @@ class Order(Base):
     status: Mapped[str] = mapped_column(String(20), default="searching")
     created_at: Mapped[str] = mapped_column(String(40))
     updated_at: Mapped[str] = mapped_column(String(40))
+    points: Mapped["OrderPoints | None"] = relationship(uselist=False,cascade="all, delete-orphan")
+
+class OrderPoints(Base):
+    __tablename__ = "order_points_v5"
+    order_id: Mapped[str] = mapped_column(ForeignKey("orders_v3.id"),primary_key=True)
+    pickup_name: Mapped[str] = mapped_column(String(400))
+    pickup_lat: Mapped[float] = mapped_column(Float)
+    pickup_lon: Mapped[float] = mapped_column(Float)
+    destination_name: Mapped[str] = mapped_column(String(400))
+    destination_lat: Mapped[float] = mapped_column(Float)
+    destination_lon: Mapped[float] = mapped_column(Float)
+
+def stored_points(o):
+    if o.points is None:
+        return demo_point(o.from_id),demo_point(o.to_id)
+    p=o.points
+    return (Point(name=p.pickup_name,latitude=p.pickup_lat,longitude=p.pickup_lon),
+            Point(name=p.destination_name,latitude=p.destination_lat,longitude=p.destination_lon))
 
 def serialize(o):
-    return {"id":o.id,"request_id":o.request_id,"from":PLACES[o.from_id][0],
-            "to":PLACES[o.to_id][0],"from_id":o.from_id,"to_id":o.to_id,
+    p,d=stored_points(o)
+    return {"id":o.id,"request_id":o.request_id,"from":p.name,
+            "to":d.name,"from_id":o.from_id if o.from_id>=0 else None,"to_id":o.to_id if o.to_id>=0 else None,
+            "pickup":p.model_dump(),"destination":d.model_dump(),
             "tariff":TARIFFS[o.tariff_id][0],"tariff_id":o.tariff_id,
             "coin":o.coin,"km":o.km,"minutes":o.minutes,"rub":o.rub,
             "fee":o.fee,"driver":o.driver,"crypto":o.crypto,"step":o.step,
@@ -161,7 +205,7 @@ def create_app(database_url=None, demo_key=None):
         yield
         engine.dispose()
 
-    app = FastAPI(title="CryptoRide development API", version="0.3.0", lifespan=lifespan)
+    app = FastAPI(title="CryptoRide development API", version="0.5.0", lifespan=lifespan)
 
     def authorized(x_demo_key: str = Header(default="")):
         if not key or not secrets.compare_digest(x_demo_key.encode(),key.encode()):
@@ -259,7 +303,7 @@ def create_app(database_url=None, demo_key=None):
 
     @app.get("/health")
     def health():
-        return {"ok":True,"mode":"demo","version":"0.3.0"}
+        return {"ok":True,"mode":"demo","version":"0.5.0"}
 
     @app.get("/v1/catalog",dependencies=[Depends(authorized)])
     def catalog():
@@ -273,7 +317,7 @@ def create_app(database_url=None, demo_key=None):
 
     def existing(s,data,u):
         old = s.scalar(select(Order).where(Order.request_id==str(data.request_id),Order.owner_id==u.id))
-        if old is not None and (old.from_id,old.to_id,old.tariff_id,old.coin)!=(data.from_id,data.to_id,data.tariff,data.coin):
+        if old is not None and (stored_points(old),old.tariff_id,old.coin)!=(route_points(data),data.tariff,data.coin):
             raise HTTPException(409,"Request ID already used with different parameters")
         return old
 
@@ -284,8 +328,11 @@ def create_app(database_url=None, demo_key=None):
             old=existing(s,data,u)
             if old is not None:
                 return serialize(old)
-            o=Order(owner_id=u.id,id=str(uuid4()),request_id=str(data.request_id),from_id=data.from_id,to_id=data.to_id,
+            o=Order(owner_id=u.id,id=str(uuid4()),request_id=str(data.request_id),from_id=data.from_id if data.from_id is not None else -1,to_id=data.to_id if data.to_id is not None else -1,
                     tariff_id=data.tariff,step=0,status="searching",created_at=utcnow(),updated_at=utcnow(),**q)
+            if data.pickup is not None:
+                p,d=route_points(data)
+                o.points=OrderPoints(pickup_name=p.name,pickup_lat=p.latitude,pickup_lon=p.longitude,destination_name=d.name,destination_lat=d.latitude,destination_lon=d.longitude)
             s.add(o)
             try:
                 s.commit()
