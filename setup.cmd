@@ -7,6 +7,7 @@ if not exist "mobile\package.json" (
   if errorlevel 1 goto fail
 )
 copy /y App.js mobile\App.js >nul
+copy /y DriverApp.js mobile\DriverApp.js >nul
 copy /y pricing.js mobile\pricing.js >nul
 copy /y location.js mobile\location.js >nul
 copy /y geocoder.js mobile\geocoder.js >nul
