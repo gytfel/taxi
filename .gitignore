@@ -1,0 +1,11 @@
+mobile/
+node_modules/
+.expo/
+.env
+.env.*
+!.env.example
+*.pem
+*.key
+*.jks
+*.p12
+*.mobileprovision
