@@ -5,10 +5,18 @@ from main import create_app
 
 KEY="test-key-not-for-deploy"
 HEADERS={"X-Demo-Key":KEY}
+PASSWORD="testing-only-password-123"
+
+def account(c,email="passenger@example.test",role="passenger"):
+    r=c.post("/v1/auth/register",headers=HEADERS,json={"email":email,"password":PASSWORD,"name":"Test","role":role})
+    assert r.status_code==201,r.text
+    return {"Authorization":"Bearer "+r.json()["access_token"],**HEADERS}
+
 
 @pytest.fixture
 def client(tmp_path):
     with TestClient(create_app(f"sqlite:///{tmp_path/'test.db'}",KEY)) as c:
+        c.headers.update(account(c))
         yield c
 
 def payload(**kw):
@@ -25,7 +33,7 @@ def change(client,o,action="advance"):
 
 def test_auth_and_health(client):
     assert client.get("/health").json()["mode"]=="demo"
-    assert client.get("/v1/orders").status_code==401
+    assert client.get("/v1/orders",headers={"Authorization":""}).status_code==401
     assert client.get("/v1/catalog",headers=HEADERS).status_code==200
 
 def test_prices(client):
@@ -73,6 +81,49 @@ def test_cancel(client):
 def test_persistence(tmp_path):
     url=f"sqlite:///{tmp_path/'persist.db'}"
     with TestClient(create_app(url,KEY)) as c:
+        auth=account(c)
+        c.headers.update(auth)
         o=create(c)
     with TestClient(create_app(url,KEY)) as c:
+        c.headers.update(auth)
         assert c.get(f"/v1/orders/{o['id']}",headers=HEADERS).json()==o
+
+def test_accounts_and_isolation(client):
+    own=client.headers.get("Authorization")
+    o=create(client)
+    other=account(client,"other@example.test")
+    assert client.get("/v1/orders",headers=other).json()==[]
+    assert client.get(f"/v1/orders/{o['id']}",headers=other).status_code==404
+    assert client.post(f"/v1/orders/{o['id']}/transition",headers=other,json={"expected_step":0,"action":"advance"}).status_code==404
+    driver=account(client,"driver@example.test","driver")
+    assert client.get("/v1/auth/me",headers=driver).json()["role"]=="driver"
+    assert client.post("/v1/orders",headers=driver,json=payload()).status_code==403
+    assert client.get("/v1/orders",headers=driver).status_code==403
+    assert client.get("/v1/auth/me").json()["email"]=="passenger@example.test"
+    assert client.headers.get("Authorization")==own
+
+def test_login_logout(client):
+    body={"email":"PASSENGER@example.test","password":PASSWORD}
+    assert client.post("/v1/auth/login",json={**body,"password":"wrong"}).status_code==401
+    r=client.post("/v1/auth/login",json=body)
+    assert r.status_code==200
+    auth={"Authorization":"Bearer "+r.json()["access_token"],**HEADERS}
+    assert client.get("/v1/auth/me",headers=auth).status_code==200
+    assert client.post("/v1/auth/logout",headers=auth).status_code==200
+    assert client.get("/v1/auth/me",headers=auth).status_code==401
+    assert client.post("/v1/auth/register",json={**body,"name":"Duplicate","role":"passenger"}).status_code==409
+    assert client.post("/v1/auth/register",json={**body,"email":"new@example.test","name":"Test","role":"admin"}).status_code==422
+
+def test_passwords_and_tokens_not_plaintext(tmp_path):
+    import sqlite3
+    path=tmp_path/"credentials.db"
+    with TestClient(create_app(f"sqlite:///{path}",KEY)) as c:
+        auth=account(c)
+        with sqlite3.connect(path) as db:
+            ph=db.execute("select password_hash from users").fetchone()[0]
+            th=db.execute("select token_hash from auth_sessions").fetchone()[0]
+            assert PASSWORD not in ph and len(ph)==97
+            assert th!=auth["Authorization"].split(" ")[1] and len(th)==64
+            db.execute("update auth_sessions set expires_at=0")
+            db.commit()
+        assert c.get("/v1/auth/me",headers=auth).status_code==401
