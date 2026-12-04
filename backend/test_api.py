@@ -198,3 +198,30 @@ def test_dispatch_cancellation_and_offline(client):
     assert change(client,a,"cancel").json()["status"]=="cancelled"
     assert client.get("/v1/driver/current",headers=d).json() is None
     assert client.get("/v1/driver/history",headers=d).json()==[]
+
+def test_admin(client,monkeypatch):
+    monkeypatch.delenv("ADMIN_API_KEY",raising=False)
+    assert client.get("/v1/admin/overview").status_code==503
+    secret="test-admin-key-not-for-real-deployment-123"
+    monkeypatch.setenv("ADMIN_API_KEY",secret)
+    assert client.get("/v1/admin/overview").status_code==401
+    o=create(client)
+    for _ in range(3):
+        o=change(client,o).json()
+    r=client.get("/v1/admin/overview",headers={"Authorization":"Bearer "+secret})
+    assert r.status_code==200,r.text
+    data=r.json()
+    assert data["passengers"]==1 and data["status_counts"]=={"completed":1}
+    assert data["demo_turnover_rub"]==o["rub"] and data["demo_fee_rub"]==o["fee"]
+    assert "pickup" not in data["orders"][0] and "owner_id" not in data["orders"][0]
+    assert client.get("/admin").status_code==200
+
+def test_expired_driver_position(client):
+    import time
+    from unittest.mock import patch
+    d=account(client,"stale@example.test","driver")
+    client.post("/v1/driver/position",headers=d,json={"latitude":55.754,"longitude":37.621})
+    o=create(client,payload(dispatch=True))
+    with patch("main.time.time",return_value=time.time()+46):
+        assert client.post("/v1/driver/match",headers=d).status_code==409
+        assert client.get(f"/v1/orders/{o['id']}").json()["status"]=="searching"
