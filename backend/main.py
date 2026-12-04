@@ -1,4 +1,7 @@
 """Private development API. All payment and driver operations are simulations."""
+import hashlib
+import re
+import time
 import math
 import os
 import secrets
@@ -9,7 +12,7 @@ from uuid import UUID, uuid4
 
 from fastapi import Depends, FastAPI, Header, HTTPException
 from pydantic import BaseModel, Field
-from sqlalchemy import String, Integer, Float, create_engine, select, update
+from sqlalchemy import String, Integer, Float, ForeignKey, BigInteger, create_engine, select, update, delete, UniqueConstraint
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import DeclarativeBase, Mapped, mapped_column, sessionmaker
 
@@ -58,10 +61,60 @@ def quote(data: RideInput):
 class Base(DeclarativeBase):
     pass
 
-class Order(Base):
-    __tablename__ = "orders"
+class User(Base):
+    __tablename__ = "users"
     id: Mapped[str] = mapped_column(String(36), primary_key=True)
-    request_id: Mapped[str] = mapped_column(String(36), unique=True)
+    email: Mapped[str] = mapped_column(String(254), unique=True)
+    name: Mapped[str] = mapped_column(String(80))
+    role: Mapped[str] = mapped_column(String(12))
+    password_hash: Mapped[str] = mapped_column(String(160))
+    created_at: Mapped[str] = mapped_column(String(40))
+
+class AuthSession(Base):
+    __tablename__ = "auth_sessions"
+    token_hash: Mapped[str] = mapped_column(String(64), primary_key=True)
+    user_id: Mapped[str] = mapped_column(ForeignKey("users.id"), index=True)
+    expires_at: Mapped[int] = mapped_column(BigInteger)
+
+class LoginInput(BaseModel):
+    email: str = Field(min_length=3,max_length=254)
+    password: str = Field(min_length=1,max_length=128)
+
+class RegisterInput(LoginInput):
+    password: str = Field(min_length=12,max_length=128)
+    name: str = Field(min_length=1,max_length=80)
+    role: Literal["passenger","driver"] = "passenger"
+
+def normalized_email(value):
+    email=value.strip().lower()
+    if not re.fullmatch(r"[^\s@]+@[^\s@.]+(?:\.[^\s@.]+)+",email):
+        raise HTTPException(422,"Invalid email")
+    return email
+
+def password_hash(password,salt=None):
+    salt=salt or secrets.token_bytes(16)
+    digest=hashlib.scrypt(password.encode(),salt=salt,n=32768,r=8,p=1,maxmem=64*1024*1024,dklen=32)
+    return salt.hex()+":"+digest.hex()
+
+def verify_password(password,encoded):
+    try:
+        return secrets.compare_digest(password_hash(password,bytes.fromhex(encoded.split(":")[0])),encoded)
+    except ValueError:
+        return False
+
+def token_hash(token):
+    return hashlib.sha256(token.encode()).hexdigest()
+
+def public_user(u):
+    return {"id":u.id,"email":u.email,"name":u.name,"role":u.role,"driver_verified":False}
+
+class Order(Base):
+    # Legacy demo orders have no owner and are deliberately never exposed.
+    __tablename__ = "orders_v3"
+    __table_args__ = (UniqueConstraint("owner_id","request_id"),)
+    owner_id: Mapped[str] = mapped_column(ForeignKey("users.id"),index=True)
+    id: Mapped[str] = mapped_column(String(36), primary_key=True)
+    request_id: Mapped[str] = mapped_column(String(36))
     from_id: Mapped[int] = mapped_column(Integer)
     to_id: Mapped[int] = mapped_column(Integer)
     tariff_id: Mapped[int] = mapped_column(Integer)
@@ -103,15 +156,81 @@ def create_app(database_url=None, demo_key=None):
         yield
         engine.dispose()
 
-    app = FastAPI(title="CryptoRide development API", version="0.2.0", lifespan=lifespan)
+    app = FastAPI(title="CryptoRide development API", version="0.3.0", lifespan=lifespan)
 
     def authorized(x_demo_key: str = Header(default="")):
         if not key or not secrets.compare_digest(x_demo_key.encode(),key.encode()):
             raise HTTPException(401,"Invalid demo key")
 
+    # The demo key is an environment gate, not a user credential.
+    def current_user(authorization: str = Header(default="")):
+        scheme,_,token=authorization.partition(" ")
+        if scheme.lower()!="bearer" or not 30<=len(token)<=128:
+            raise HTTPException(401,"Authentication required")
+        with Session() as s:
+            auth=s.get(AuthSession,token_hash(token))
+            if auth is None or auth.expires_at<=int(time.time()):
+                raise HTTPException(401,"Session expired or invalid")
+            u=s.get(User,auth.user_id)
+            if u is None:
+                raise HTTPException(401,"Authentication required")
+            return u
+
+    def passenger(u: User = Depends(current_user)):
+        if u.role!="passenger":
+            raise HTTPException(403,"Passenger account required")
+        return u
+
+    def new_session(s,u):
+        token=secrets.token_urlsafe(32)
+        expiry=int(time.time())+7*24*3600
+        s.execute(delete(AuthSession).where(AuthSession.expires_at<=int(time.time())))
+        s.add(AuthSession(token_hash=token_hash(token),user_id=u.id,expires_at=expiry))
+        s.commit()
+        return {"access_token":token,"token_type":"bearer","expires_at":expiry,"user":public_user(u)}
+
+    @app.post("/v1/auth/register",dependencies=[Depends(authorized)],status_code=201)
+    def register(data: RegisterInput):
+        email=normalized_email(data.email)
+        name=data.name.strip()
+        if not name:
+            raise HTTPException(422,"Name required")
+        with Session() as s:
+            u=User(id=str(uuid4()),email=email,name=name,role=data.role,
+                   password_hash=password_hash(data.password),created_at=utcnow())
+            s.add(u)
+            try:
+                s.flush()
+            except IntegrityError:
+                s.rollback()
+                raise HTTPException(409,"Account already exists")
+            return new_session(s,u)
+
+    @app.post("/v1/auth/login",dependencies=[Depends(authorized)])
+    def login(data: LoginInput):
+        email=normalized_email(data.email)
+        with Session() as s:
+            u=s.scalar(select(User).where(User.email==email))
+            fallback="00"*16+":"+"00"*32
+            valid=verify_password(data.password,u.password_hash if u else fallback)
+            if u is None or not valid:
+                raise HTTPException(401,"Invalid email or password")
+            return new_session(s,u)
+
+    @app.get("/v1/auth/me",dependencies=[Depends(authorized)])
+    def me(u: User=Depends(current_user)):
+        return public_user(u)
+
+    @app.post("/v1/auth/logout",dependencies=[Depends(authorized)])
+    def logout(authorization: str=Header(default=""),u: User=Depends(current_user)):
+        with Session() as s:
+            s.execute(delete(AuthSession).where(AuthSession.token_hash==token_hash(authorization.partition(" ")[2])))
+            s.commit()
+        return {"ok":True}
+
     @app.get("/health")
     def health():
-        return {"ok":True,"mode":"demo","version":"0.2.0"}
+        return {"ok":True,"mode":"demo","version":"0.3.0"}
 
     @app.get("/v1/catalog",dependencies=[Depends(authorized)])
     def catalog():
@@ -123,52 +242,52 @@ def create_app(database_url=None, demo_key=None):
     def get_quote(data: RideInput):
         return {**quote(data),"demo":True}
 
-    def existing(s,data):
-        old = s.scalar(select(Order).where(Order.request_id==str(data.request_id)))
+    def existing(s,data,u):
+        old = s.scalar(select(Order).where(Order.request_id==str(data.request_id),Order.owner_id==u.id))
         if old is not None and (old.from_id,old.to_id,old.tariff_id,old.coin)!=(data.from_id,data.to_id,data.tariff,data.coin):
             raise HTTPException(409,"Request ID already used with different parameters")
         return old
 
     @app.post("/v1/orders",dependencies=[Depends(authorized)],status_code=201)
-    def create_order(data: OrderInput):
+    def create_order(data: OrderInput,u: User=Depends(passenger)):
         q = quote(data)
         with Session() as s:
-            old=existing(s,data)
+            old=existing(s,data,u)
             if old is not None:
                 return serialize(old)
-            o=Order(id=str(uuid4()),request_id=str(data.request_id),from_id=data.from_id,to_id=data.to_id,
+            o=Order(owner_id=u.id,id=str(uuid4()),request_id=str(data.request_id),from_id=data.from_id,to_id=data.to_id,
                     tariff_id=data.tariff,step=0,status="searching",created_at=utcnow(),updated_at=utcnow(),**q)
             s.add(o)
             try:
                 s.commit()
             except IntegrityError:
                 s.rollback()
-                old=existing(s,data)
+                old=existing(s,data,u)
                 if old is not None:
                     return serialize(old)
                 raise
             return serialize(o)
 
     @app.get("/v1/orders",dependencies=[Depends(authorized)])
-    def list_orders(limit: int=20):
+    def list_orders(limit: int=20,u: User=Depends(passenger)):
         if not 1<=limit<=100:
             raise HTTPException(422,"Limit must be 1..100")
         with Session() as s:
-            return [serialize(o) for o in s.scalars(select(Order).order_by(Order.created_at.desc()).limit(limit))]
+            return [serialize(o) for o in s.scalars(select(Order).where(Order.owner_id==u.id).order_by(Order.created_at.desc()).limit(limit))]
 
     @app.get("/v1/orders/{order_id}",dependencies=[Depends(authorized)])
-    def get_order(order_id: UUID):
+    def get_order(order_id: UUID,u: User=Depends(passenger)):
         with Session() as s:
             o=s.get(Order,str(order_id))
-            if o is None:
+            if o is None or o.owner_id!=u.id:
                 raise HTTPException(404,"Order not found")
             return serialize(o)
 
     @app.post("/v1/orders/{order_id}/transition",dependencies=[Depends(authorized)])
-    def transition(order_id: UUID,data: Transition):
+    def transition(order_id: UUID,data: Transition,u: User=Depends(passenger)):
         with Session() as s:
             o=s.get(Order,str(order_id))
-            if o is None:
+            if o is None or o.owner_id!=u.id:
                 raise HTTPException(404,"Order not found")
             if o.step!=data.expected_step or o.status not in STATES[:3]:
                 raise HTTPException(409,"Order status changed; reload it")
@@ -179,7 +298,7 @@ def create_app(database_url=None, demo_key=None):
             else:
                 next_step=o.step+1
                 status=STATES[next_step]
-            result=s.execute(update(Order).where(Order.id==o.id,Order.step==data.expected_step,
+            result=s.execute(update(Order).where(Order.id==o.id,Order.owner_id==u.id,Order.step==data.expected_step,
                         Order.status==o.status).values(step=next_step,status=status,updated_at=utcnow()))
             if result.rowcount!=1:
                 s.rollback()
