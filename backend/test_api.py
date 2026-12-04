@@ -127,3 +127,21 @@ def test_passwords_and_tokens_not_plaintext(tmp_path):
             db.execute("update auth_sessions set expires_at=0")
             db.commit()
         assert c.get("/v1/auth/me",headers=auth).status_code==401
+
+def test_custom_points(client):
+    p={"name":"Test street 10","latitude":50.11,"longitude":8.68}
+    d={"name":"Test street 20","latitude":50.12,"longitude":8.69}
+    body={"request_id":str(uuid4()),"pickup":p,"destination":d,"tariff":0,"coin":"USDT"}
+    q=client.post("/v1/quote",json=body)
+    assert q.status_code==200,q.text
+    a=create(client,body)
+    assert a["pickup"]==p and a["destination"]==d and a["from_id"] is None
+    assert a["rub"]==q.json()["rub"]
+    assert create(client,body)["id"]==a["id"]
+    assert client.get(f"/v1/orders/{a['id']}").json()==a
+    assert change(client,a).json()["pickup"]==p
+    assert client.post("/v1/orders",json={**body,"pickup":{**p,"name":"different"}}).status_code==409
+    for bad in [{**body,"pickup":{**p,"latitude":91}},{**body,"destination":p},{**body,"destination":{"name":"Far","latitude":0,"longitude":0}},{**body,"from_id":0}]:
+        assert client.post("/v1/quote",json=bad).status_code==422
+    old=create(client)
+    assert old["pickup"]["name"]==old["from"] and old["from_id"]==0
