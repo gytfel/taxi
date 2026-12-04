@@ -7,6 +7,18 @@ permissions:
 jobs:
   test:
     runs-on: ubuntu-latest
+    services:
+      postgres:
+        image: postgres:17-alpine
+        env:
+          POSTGRES_USER: taxi_test
+          POSTGRES_PASSWORD: local_ci_only
+          POSTGRES_DB: taxi_test
+        ports:
+          - 5432:5432
+        options: --health-cmd "pg_isready -U taxi_test -d taxi_test" --health-interval 5s --health-timeout 5s --health-retries 12
+    env:
+      TEST_POSTGRES_URL: postgresql+psycopg://taxi_test:local_ci_only@127.0.0.1:5432/taxi_test
     defaults:
       run:
         working-directory: backend
