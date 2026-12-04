@@ -1,4 +1,6 @@
 """Private development API. All payment and driver operations are simulations."""
+import json
+from urllib.request import urlopen
 import hashlib
 import re
 import time
@@ -59,6 +61,8 @@ class RideInput(BaseModel):
 
 class OrderInput(RideInput):
     request_id: UUID
+    quote_id: UUID | None = None
+    dispatch: bool = False
 
 class Transition(BaseModel):
     expected_step: int = Field(ge=0, le=3, strict=True)
@@ -81,11 +85,38 @@ def quote(data: RideInput):
     if direct<0.02 or direct>150:
         raise HTTPException(422,"Trip must be between 20 m and 150 km straight-line distance (demo)")
     km = max(1.0, rnd(direct*1.3*10)/10)
+    return fare(data,km,max(5,rnd(km*3+4)))
+
+def fare(data,km,minutes):
     name,base,rate = TARIFFS[data.tariff]
     rub = rnd(base+rate*km)
     fee = rnd(rub*0.1)
-    return dict(km=km, minutes=max(5,rnd(km*3+4)), rub=rub, fee=fee,
+    return dict(km=km, minutes=minutes, rub=rub, fee=fee,
                 driver=rub-fee, crypto=f"{rub/FX[data.coin]:.4f}", coin=data.coin)
+
+def route_osrm(base,p,d):
+    if not base:
+        raise HTTPException(503,"Road routing is not configured")
+    path=f"/route/v1/driving/{p.longitude:.6f},{p.latitude:.6f};{d.longitude:.6f},{d.latitude:.6f}?overview=full&geometries=geojson&steps=false"
+    try:
+        with urlopen(base.rstrip("/")+path,timeout=8) as response:
+            raw=json.loads(response.read(2_000_001))
+        r=raw["routes"][0]
+        if raw["code"]!="Ok":
+            raise ValueError()
+        km=float(r["distance"])/1000
+        minutes=max(1,math.ceil(float(r["duration"])/60))
+        coords=r["geometry"]["coordinates"]
+        if not math.isfinite(km) or not 0<km<=500 or not 1<=minutes<=1440 or not 2<=len(coords)<=25000:
+            raise ValueError()
+        geometry=[]
+        for lon,lat in coords:
+            if not -90<=lat<=90 or not -180<=lon<=180:
+                raise ValueError()
+            geometry.append({"latitude":lat,"longitude":lon})
+        return km,minutes,geometry
+    except Exception:
+        raise HTTPException(503,"Road route unavailable; retry or use explicit demo estimate")
 
 class Base(DeclarativeBase):
     pass
@@ -158,6 +189,7 @@ class Order(Base):
     status: Mapped[str] = mapped_column(String(20), default="searching")
     created_at: Mapped[str] = mapped_column(String(40))
     updated_at: Mapped[str] = mapped_column(String(40))
+    road: Mapped["RideRoute | None"] = relationship(uselist=False,cascade="all, delete-orphan")
     points: Mapped["OrderPoints | None"] = relationship(uselist=False,cascade="all, delete-orphan")
 
 class OrderPoints(Base):
@@ -169,6 +201,23 @@ class OrderPoints(Base):
     destination_name: Mapped[str] = mapped_column(String(400))
     destination_lat: Mapped[float] = mapped_column(Float)
     destination_lon: Mapped[float] = mapped_column(Float)
+
+class RouteQuote(Base):
+    __tablename__="route_quotes_v6"
+    id: Mapped[str]=mapped_column(String(36),primary_key=True)
+    owner_id: Mapped[str]=mapped_column(ForeignKey("users.id"),index=True)
+    request_json: Mapped[str]=mapped_column(String)
+    result_json: Mapped[str]=mapped_column(String)
+    expires_at: Mapped[int]=mapped_column(BigInteger,index=True)
+
+class RideRoute(Base):
+    __tablename__="ride_routes_v6"
+    order_id: Mapped[str]=mapped_column(ForeignKey("orders_v3.id"),primary_key=True)
+    result_json: Mapped[str]=mapped_column(String)
+
+def route_signature(data):
+    p,d=route_points(data)
+    return json.dumps([p.model_dump(),d.model_dump(),data.tariff,data.coin],sort_keys=True,ensure_ascii=False)
 
 def stored_points(o):
     if o.points is None:
@@ -182,6 +231,7 @@ def serialize(o):
     return {"id":o.id,"request_id":o.request_id,"from":p.name,
             "to":d.name,"from_id":o.from_id if o.from_id>=0 else None,"to_id":o.to_id if o.to_id>=0 else None,
             "pickup":p.model_dump(),"destination":d.model_dump(),
+            "route":json.loads(o.road.result_json) if o.road else None,
             "tariff":TARIFFS[o.tariff_id][0],"tariff_id":o.tariff_id,
             "coin":o.coin,"km":o.km,"minutes":o.minutes,"rub":o.rub,
             "fee":o.fee,"driver":o.driver,"crypto":o.crypto,"step":o.step,
@@ -190,7 +240,8 @@ def serialize(o):
             "payout_status":"simulated_completed" if o.status=="completed" else "not_paid",
             "demo":True}
 
-def create_app(database_url=None, demo_key=None):
+def create_app(database_url=None, demo_key=None, router=None):
+    router=router or (lambda p,d: route_osrm(os.getenv('OSRM_URL',''),p,d))
     url = database_url or os.getenv("DATABASE_URL","sqlite:///./taxi.db")
     key = demo_key if demo_key is not None else os.getenv("DEMO_API_KEY","")
     kwargs = {"connect_args":{"check_same_thread":False}} if url.startswith("sqlite") else {}
@@ -205,7 +256,7 @@ def create_app(database_url=None, demo_key=None):
         yield
         engine.dispose()
 
-    app = FastAPI(title="CryptoRide development API", version="0.5.0", lifespan=lifespan)
+    app = FastAPI(title="CryptoRide development API", version="0.6.0", lifespan=lifespan)
 
     def authorized(x_demo_key: str = Header(default="")):
         if not key or not secrets.compare_digest(x_demo_key.encode(),key.encode()):
@@ -303,7 +354,7 @@ def create_app(database_url=None, demo_key=None):
 
     @app.get("/health")
     def health():
-        return {"ok":True,"mode":"demo","version":"0.5.0"}
+        return {"ok":True,"mode":"demo","version":"0.6.0"}
 
     @app.get("/v1/catalog",dependencies=[Depends(authorized)])
     def catalog():
@@ -314,6 +365,18 @@ def create_app(database_url=None, demo_key=None):
     @app.post("/v1/quote",dependencies=[Depends(authorized)])
     def get_quote(data: RideInput):
         return {**quote(data),"demo":True}
+
+    @app.post("/v1/road-quote",dependencies=[Depends(authorized),Depends(auth_limit)])
+    def road_quote(data: RideInput,u: User=Depends(passenger)):
+        quote(data) # validate geographical bounds
+        km,minutes,geometry=router(*route_points(data))
+        result={**fare(data,max(.1,rnd(km*10)/10),minutes),"geometry":geometry,"source":"osrm","demo":True}
+        with Session() as s:
+            s.execute(delete(RouteQuote).where(RouteQuote.expires_at<=int(time.time())))
+            record=RouteQuote(id=str(uuid4()),owner_id=u.id,request_json=route_signature(data),result_json=json.dumps(result),expires_at=int(time.time())+600)
+            s.add(record)
+            s.commit()
+            return {**result,"quote_id":record.id,"expires_at":record.expires_at}
 
     def existing(s,data,u):
         old = s.scalar(select(Order).where(Order.request_id==str(data.request_id),Order.owner_id==u.id))
@@ -328,11 +391,20 @@ def create_app(database_url=None, demo_key=None):
             old=existing(s,data,u)
             if old is not None:
                 return serialize(old)
+            road=None
+            if data.quote_id is not None:
+                rec=s.get(RouteQuote,str(data.quote_id))
+                if rec is None or rec.owner_id!=u.id or rec.expires_at<=int(time.time()) or rec.request_json!=route_signature(data):
+                    raise HTTPException(409,"Road quote expired or does not match; recalculate")
+                road=json.loads(rec.result_json)
+                q={k:road[k] for k in ("km","minutes","rub","fee","driver","crypto","coin")}
             o=Order(owner_id=u.id,id=str(uuid4()),request_id=str(data.request_id),from_id=data.from_id if data.from_id is not None else -1,to_id=data.to_id if data.to_id is not None else -1,
                     tariff_id=data.tariff,step=0,status="searching",created_at=utcnow(),updated_at=utcnow(),**q)
             if data.pickup is not None:
                 p,d=route_points(data)
                 o.points=OrderPoints(pickup_name=p.name,pickup_lat=p.latitude,pickup_lon=p.longitude,destination_name=d.name,destination_lat=d.latitude,destination_lon=d.longitude)
+            if road is not None:
+                o.road=RideRoute(result_json=json.dumps(road))
             s.add(o)
             try:
                 s.commit()
