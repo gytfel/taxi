@@ -189,6 +189,7 @@ class Order(Base):
     status: Mapped[str] = mapped_column(String(20), default="searching")
     created_at: Mapped[str] = mapped_column(String(40))
     updated_at: Mapped[str] = mapped_column(String(40))
+    dispatch_info: Mapped["Dispatch | None"] = relationship(uselist=False,cascade="all, delete-orphan")
     road: Mapped["RideRoute | None"] = relationship(uselist=False,cascade="all, delete-orphan")
     points: Mapped["OrderPoints | None"] = relationship(uselist=False,cascade="all, delete-orphan")
 
@@ -209,6 +210,29 @@ class RouteQuote(Base):
     request_json: Mapped[str]=mapped_column(String)
     result_json: Mapped[str]=mapped_column(String)
     expires_at: Mapped[int]=mapped_column(BigInteger,index=True)
+
+class DriverPosition(Base):
+    __tablename__="driver_positions_v7"
+    driver_id: Mapped[str]=mapped_column(ForeignKey("users.id"),primary_key=True)
+    latitude: Mapped[float]=mapped_column(Float)
+    longitude: Mapped[float]=mapped_column(Float)
+    updated: Mapped[int]=mapped_column(BigInteger,index=True)
+    online: Mapped[int]=mapped_column(Integer,default=0)
+
+class Dispatch(Base):
+    __tablename__="dispatch_v7"
+    order_id: Mapped[str]=mapped_column(ForeignKey("orders_v3.id"),primary_key=True)
+    driver_id: Mapped[str | None]=mapped_column(ForeignKey("users.id"),nullable=True,index=True)
+    active_driver: Mapped[str | None]=mapped_column(String(36),unique=True,nullable=True)
+
+class DriverFix(BaseModel):
+    latitude: float=Field(ge=-90,le=90,allow_inf_nan=False)
+    longitude: float=Field(ge=-180,le=180,allow_inf_nan=False)
+
+def distance_km(a,b,c,d):
+    x,y=map(math.radians,[a,c])
+    h=math.sin((y-x)/2)**2+math.cos(x)*math.cos(y)*math.sin(math.radians(d-b)/2)**2
+    return 6371*2*math.asin(math.sqrt(min(1,h)))
 
 class RideRoute(Base):
     __tablename__="ride_routes_v6"
@@ -232,6 +256,7 @@ def serialize(o):
             "to":d.name,"from_id":o.from_id if o.from_id>=0 else None,"to_id":o.to_id if o.to_id>=0 else None,
             "pickup":p.model_dump(),"destination":d.model_dump(),
             "route":json.loads(o.road.result_json) if o.road else None,
+            "dispatch":o.dispatch_info is not None,
             "tariff":TARIFFS[o.tariff_id][0],"tariff_id":o.tariff_id,
             "coin":o.coin,"km":o.km,"minutes":o.minutes,"rub":o.rub,
             "fee":o.fee,"driver":o.driver,"crypto":o.crypto,"step":o.step,
@@ -256,7 +281,7 @@ def create_app(database_url=None, demo_key=None, router=None):
         yield
         engine.dispose()
 
-    app = FastAPI(title="CryptoRide development API", version="0.6.0", lifespan=lifespan)
+    app = FastAPI(title="CryptoRide development API", version="0.7.0", lifespan=lifespan)
 
     def authorized(x_demo_key: str = Header(default="")):
         if not key or not secrets.compare_digest(x_demo_key.encode(),key.encode()):
@@ -304,6 +329,116 @@ def create_app(database_url=None, demo_key=None, router=None):
         if u.role!="passenger":
             raise HTTPException(403,"Passenger account required")
         return u
+
+    def driver_user(u: User=Depends(current_user)):
+        if u.role!="driver":
+            raise HTTPException(403,"Driver account required")
+        return u
+
+    def driver_position(s,o):
+        if not o.dispatch_info or not o.dispatch_info.driver_id or o.status not in ("assigned","in_progress"):
+            return None
+        pos=s.get(DriverPosition,o.dispatch_info.driver_id)
+        if pos is None or not pos.online or pos.updated<int(time.time())-45:
+            return None
+        return {"latitude":pos.latitude,"longitude":pos.longitude,"updated_at":pos.updated}
+
+    def order_view(s,o):
+        info=serialize(o)
+        info["driver_position"]=driver_position(s,o)
+        if o.dispatch_info and o.dispatch_info.driver_id:
+            u=s.get(User,o.dispatch_info.driver_id)
+            info["driver_name"]=u.name if u else "Driver"
+        return info
+
+    @app.post("/v1/driver/position",dependencies=[Depends(authorized)])
+    def position(data: DriverFix,u: User=Depends(driver_user)):
+        with Session() as s:
+            pos=s.get(DriverPosition,u.id)
+            if pos is None:
+                pos=DriverPosition(driver_id=u.id)
+                s.add(pos)
+            pos.latitude,pos.longitude,pos.updated,pos.online=data.latitude,data.longitude,int(time.time()),1
+            try:
+                s.commit()
+            except IntegrityError:
+                s.rollback()
+                raise HTTPException(409,"Retry position update")
+            return {"ok":True}
+
+    @app.post("/v1/driver/offline",dependencies=[Depends(authorized)])
+    def offline(u: User=Depends(driver_user)):
+        with Session() as s:
+            s.execute(update(DriverPosition).where(DriverPosition.driver_id==u.id).values(online=0))
+            s.commit()
+        return {"ok":True}
+
+    @app.get("/v1/driver/current",dependencies=[Depends(authorized)])
+    def driver_current(u: User=Depends(driver_user)):
+        with Session() as s:
+            row=s.scalar(select(Dispatch).where(Dispatch.active_driver==u.id))
+            return order_view(s,s.get(Order,row.order_id)) if row else None
+
+    @app.post("/v1/driver/match",dependencies=[Depends(authorized)])
+    def match(u: User=Depends(driver_user)):
+        # Opt-in automatic dispatch, restricted to fresh online demo drivers.
+        with Session() as s:
+            row=s.scalar(select(Dispatch).where(Dispatch.active_driver==u.id))
+            if row:
+                return order_view(s,s.get(Order,row.order_id))
+            fresh=int(time.time())-45
+            pos=s.get(DriverPosition,u.id)
+            if not pos or not pos.online or pos.updated<fresh:
+                raise HTTPException(409,"Fresh online position required")
+            occupied=select(Dispatch.active_driver).where(Dispatch.active_driver.is_not(None))
+            drivers=list(s.scalars(select(DriverPosition).where(DriverPosition.online==1,DriverPosition.updated>=fresh,DriverPosition.driver_id.not_in(occupied))))
+            orders=list(s.scalars(select(Order).join(Dispatch).where(Order.status=="searching",Dispatch.driver_id.is_(None)).order_by(Order.created_at).limit(100)))
+            for o in orders:
+                p,_=stored_points(o)
+                candidates=sorted((distance_km(p.latitude,p.longitude,d.latitude,d.longitude),d.driver_id) for d in drivers)
+                if not candidates or candidates[0][0]>10 or candidates[0][1]!=u.id:
+                    continue
+                try:
+                    changed=s.execute(update(Order).where(Order.id==o.id,Order.status=="searching",Order.step==0).values(status="assigned",step=1,updated_at=utcnow()))
+                    if changed.rowcount!=1:
+                        s.rollback()
+                        return None
+                    changed=s.execute(update(Dispatch).where(Dispatch.order_id==o.id,Dispatch.driver_id.is_(None)).values(driver_id=u.id,active_driver=u.id))
+                    if changed.rowcount!=1:
+                        s.rollback()
+                        return None
+                    s.commit()
+                    s.refresh(o)
+                    return order_view(s,o)
+                except IntegrityError:
+                    s.rollback()
+                    return None
+            return None
+
+    @app.post("/v1/driver/orders/{order_id}/transition",dependencies=[Depends(authorized)])
+    def driver_transition(order_id: UUID,data: Transition,u: User=Depends(driver_user)):
+        with Session() as s:
+            o=s.get(Order,str(order_id))
+            if not o or not o.dispatch_info or o.dispatch_info.active_driver!=u.id:
+                raise HTTPException(404,"Order not found")
+            if data.action!="advance" or o.step not in (1,2) or o.step!=data.expected_step:
+                raise HTTPException(409,"Invalid transition")
+            step=o.step+1
+            result=s.execute(update(Order).where(Order.id==o.id,Order.step==o.step,Order.status==o.status).values(step=step,status=STATES[step],updated_at=utcnow()))
+            if result.rowcount!=1:
+                s.rollback()
+                raise HTTPException(409,"Order changed")
+            if step==3:
+                o.dispatch_info.active_driver=None
+            s.commit()
+            s.refresh(o)
+            return order_view(s,o)
+
+    @app.get("/v1/driver/history",dependencies=[Depends(authorized)])
+    def driver_history(u: User=Depends(driver_user)):
+        with Session() as s:
+            rows=s.scalars(select(Order).join(Dispatch).where(Dispatch.driver_id==u.id,Order.status=="completed").order_by(Order.created_at.desc()).limit(100))
+            return [order_view(s,o) for o in rows]
 
     def new_session(s,u):
         token=secrets.token_urlsafe(32)
@@ -354,7 +489,7 @@ def create_app(database_url=None, demo_key=None, router=None):
 
     @app.get("/health")
     def health():
-        return {"ok":True,"mode":"demo","version":"0.6.0"}
+        return {"ok":True,"mode":"demo","version":"0.7.0"}
 
     @app.get("/v1/catalog",dependencies=[Depends(authorized)])
     def catalog():
@@ -380,7 +515,7 @@ def create_app(database_url=None, demo_key=None, router=None):
 
     def existing(s,data,u):
         old = s.scalar(select(Order).where(Order.request_id==str(data.request_id),Order.owner_id==u.id))
-        if old is not None and (stored_points(old),old.tariff_id,old.coin)!=(route_points(data),data.tariff,data.coin):
+        if old is not None and (stored_points(old),old.tariff_id,old.coin,old.dispatch_info is not None)!=(route_points(data),data.tariff,data.coin,data.dispatch):
             raise HTTPException(409,"Request ID already used with different parameters")
         return old
 
@@ -390,7 +525,7 @@ def create_app(database_url=None, demo_key=None, router=None):
         with Session() as s:
             old=existing(s,data,u)
             if old is not None:
-                return serialize(old)
+                return order_view(s,old)
             road=None
             if data.quote_id is not None:
                 rec=s.get(RouteQuote,str(data.quote_id))
@@ -405,6 +540,8 @@ def create_app(database_url=None, demo_key=None, router=None):
                 o.points=OrderPoints(pickup_name=p.name,pickup_lat=p.latitude,pickup_lon=p.longitude,destination_name=d.name,destination_lat=d.latitude,destination_lon=d.longitude)
             if road is not None:
                 o.road=RideRoute(result_json=json.dumps(road))
+            if data.dispatch:
+                o.dispatch_info=Dispatch()
             s.add(o)
             try:
                 s.commit()
@@ -412,16 +549,16 @@ def create_app(database_url=None, demo_key=None, router=None):
                 s.rollback()
                 old=existing(s,data,u)
                 if old is not None:
-                    return serialize(old)
+                    return order_view(s,old)
                 raise
-            return serialize(o)
+            return order_view(s,o)
 
     @app.get("/v1/orders",dependencies=[Depends(authorized)])
     def list_orders(limit: int=20,u: User=Depends(passenger)):
         if not 1<=limit<=100:
             raise HTTPException(422,"Limit must be 1..100")
         with Session() as s:
-            return [serialize(o) for o in s.scalars(select(Order).where(Order.owner_id==u.id).order_by(Order.created_at.desc()).limit(limit))]
+            return [order_view(s,o) for o in s.scalars(select(Order).where(Order.owner_id==u.id).order_by(Order.created_at.desc()).limit(limit))]
 
     @app.get("/v1/orders/{order_id}",dependencies=[Depends(authorized)])
     def get_order(order_id: UUID,u: User=Depends(passenger)):
@@ -429,7 +566,7 @@ def create_app(database_url=None, demo_key=None, router=None):
             o=s.get(Order,str(order_id))
             if o is None or o.owner_id!=u.id:
                 raise HTTPException(404,"Order not found")
-            return serialize(o)
+            return order_view(s,o)
 
     @app.post("/v1/orders/{order_id}/transition",dependencies=[Depends(authorized)])
     def transition(order_id: UUID,data: Transition,u: User=Depends(passenger)):
@@ -439,6 +576,8 @@ def create_app(database_url=None, demo_key=None, router=None):
                 raise HTTPException(404,"Order not found")
             if o.step!=data.expected_step or o.status not in STATES[:3]:
                 raise HTTPException(409,"Order status changed; reload it")
+            if o.dispatch_info and data.action=="advance":
+                raise HTTPException(403,"Only the assigned driver can advance this order")
             if data.action=="cancel":
                 if o.step>1:
                     raise HTTPException(409,"Cannot cancel a started ride")
@@ -451,9 +590,11 @@ def create_app(database_url=None, demo_key=None, router=None):
             if result.rowcount!=1:
                 s.rollback()
                 raise HTTPException(409,"Order status changed; reload it")
+            if status=="cancelled" and o.dispatch_info:
+                o.dispatch_info.active_driver=None
             s.commit()
             s.refresh(o)
-            return serialize(o)
+            return order_view(s,o)
 
     return app
 
