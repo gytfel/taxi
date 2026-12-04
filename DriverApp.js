@@ -2,12 +2,14 @@ import React,{useEffect,useRef,useState} from 'react';
 import {AppState,SafeAreaView,ScrollView,Text,View,TouchableOpacity,StyleSheet,Alert} from 'react-native';
 import MapView,{Marker,Polyline} from 'react-native-maps';
 import usePassengerLocation from './usePassengerLocation';
+import * as Location from 'expo-location';
+const {normalizeFix}=require('./location.js');
 
 const Button=({title,onPress})=><TouchableOpacity onPress={onPress} style={s.button}><Text style={s.buttonText}>{title}</Text></TouchableOpacity>;
 export default function DriverApp({session,request,logout,onExpired}){
  const [online,setOnline]=useState(false),[active,setActive]=useState(AppState.currentState==='active'),[order,setOrder]=useState(null),[history,setHistory]=useState([]),[status,setStatus]=useState('Не на линии');
  const gps=usePassengerLocation(online);
- const fix=useRef(null);fix.current=gps.fix;
+ const fix=useRef(null);fix.current=gps.fix;const gpsStatus=useRef(gps.status);gpsStatus.current=gps.status;
  const mutex=useRef(false),generation=useRef(0),lastOrder=useRef(null);lastOrder.current=order;
  const api=(path,body)=>request(path,body,session.token);
  useEffect(()=>{const sub=AppState.addEventListener('change',x=>setActive(x==='active'));return()=>sub.remove();},[]);
@@ -19,7 +21,11 @@ export default function DriverApp({session,request,logout,onExpired}){
    const epoch=++generation.current;
    let disposed=false;
    const tick=()=>action(async()=>{
-     const p=fix.current;
+     let p=fix.current;
+     if(p&&Date.now()-p.timestamp>25000&&gpsStatus.current==='ready'){
+       p=normalizeFix(await Location.getCurrentPositionAsync({accuracy:Location.Accuracy.High}));
+     }
+     if(disposed||generation.current!==epoch||AppState.currentState!=='active')return;
      if(!p||Date.now()-p.timestamp>45000){setStatus('Ожидаем свежую позицию GPS');return;}
      await api('/v1/driver/position',{latitude:p.latitude,longitude:p.longitude});
      if(disposed||generation.current!==epoch)return;
@@ -32,10 +38,10 @@ export default function DriverApp({session,request,logout,onExpired}){
  useEffect(()=>{
    if(online&&active)return;
    const epoch=++generation.current;
-   let disposed=false;
+   let disposed=false,stopped=false;
    const stop=async()=>{
-     if(disposed||generation.current!==epoch||mutex.current)return;
-     await action(async()=>{await api('/v1/driver/offline',{});if(!disposed)setStatus('Не на линии');});
+     if(stopped||disposed||generation.current!==epoch||mutex.current)return;
+     await action(async()=>{await api('/v1/driver/offline',{});stopped=true;if(!disposed)setStatus('Не на линии');});
    };
    stop();const timer=setInterval(stop,5000);
    return()=>{disposed=true;clearInterval(timer);};
