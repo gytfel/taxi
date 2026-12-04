@@ -225,3 +225,26 @@ def test_expired_driver_position(client):
     with patch("main.time.time",return_value=time.time()+46):
         assert client.post("/v1/driver/match",headers=d).status_code==409
         assert client.get(f"/v1/orders/{o['id']}").json()["status"]=="searching"
+
+def test_postgres_concurrent_dispatch():
+    import os
+    from concurrent.futures import ThreadPoolExecutor
+    url=os.getenv("TEST_POSTGRES_URL")
+    if not url:
+        pytest.skip("Set TEST_POSTGRES_URL to a disposable empty test database")
+    with TestClient(create_app(url,KEY)) as c:
+        c.headers.update(account(c,"pg-passenger@example.test"))
+        driver=account(c,"pg-driver@example.test","driver")
+        c.post("/v1/driver/position",headers=driver,json={"latitude":55.754,"longitude":37.621})
+        first=create(c,payload(dispatch=True))
+        second=create(c,payload(dispatch=True))
+        def match():
+            return c.post("/v1/driver/match",headers=driver)
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            responses=list(pool.map(lambda _:match(),range(2)))
+        assert all(r.status_code==200 for r in responses)
+        current=c.get("/v1/driver/current",headers=driver).json()
+        assert current and current["id"] in (first["id"],second["id"])
+        orders=c.get("/v1/orders").json()
+        assert sum(o["status"]=="assigned" for o in orders)==1
+        assert sum(o["status"]=="searching" for o in orders)==1
