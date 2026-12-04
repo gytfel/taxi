@@ -12,6 +12,11 @@ from uuid import UUID, uuid4
 
 from fastapi import Depends, FastAPI, Header, HTTPException
 from pydantic import BaseModel, Field
+from fastapi.exceptions import RequestValidationError
+from fastapi.responses import JSONResponse
+from threading import Lock
+from collections import deque
+from fastapi import Request
 from sqlalchemy import String, Integer, Float, ForeignKey, BigInteger, create_engine, select, update, delete, UniqueConstraint
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import DeclarativeBase, Mapped, mapped_column, sessionmaker
@@ -162,6 +167,30 @@ def create_app(database_url=None, demo_key=None):
         if not key or not secrets.compare_digest(x_demo_key.encode(),key.encode()):
             raise HTTPException(401,"Invalid demo key")
 
+    @app.exception_handler(RequestValidationError)
+    async def validation_error(request, exc):
+        return JSONResponse(status_code=422,content={"detail":"Invalid request fields"})
+
+    # Local, per-process throttling; production needs shared limits at the gateway.
+    attempts = {}
+    rate_lock = Lock()
+
+    def auth_limit(request: Request):
+        now=time.monotonic()
+        ip=request.client.host if request.client else "unknown"
+        with rate_lock:
+            for k,q in list(attempts.items()):
+                while q and q[0]<=now-60:
+                    q.popleft()
+                if not q:
+                    del attempts[k]
+            if ip not in attempts and len(attempts)>=2048:
+                raise HTTPException(429,"Try again later")
+            q=attempts.setdefault(ip,deque())
+            if len(q)>=20:
+                raise HTTPException(429,"Too many requests; try again in one minute")
+            q.append(now)
+
     # The demo key is an environment gate, not a user credential.
     def current_user(authorization: str = Header(default="")):
         scheme,_,token=authorization.partition(" ")
@@ -189,7 +218,7 @@ def create_app(database_url=None, demo_key=None):
         s.commit()
         return {"access_token":token,"token_type":"bearer","expires_at":expiry,"user":public_user(u)}
 
-    @app.post("/v1/auth/register",dependencies=[Depends(authorized)],status_code=201)
+    @app.post("/v1/auth/register",dependencies=[Depends(authorized),Depends(auth_limit)],status_code=201)
     def register(data: RegisterInput):
         email=normalized_email(data.email)
         name=data.name.strip()
@@ -206,7 +235,7 @@ def create_app(database_url=None, demo_key=None):
                 raise HTTPException(409,"Account already exists")
             return new_session(s,u)
 
-    @app.post("/v1/auth/login",dependencies=[Depends(authorized)])
+    @app.post("/v1/auth/login",dependencies=[Depends(authorized),Depends(auth_limit)])
     def login(data: LoginInput):
         email=normalized_email(data.email)
         with Session() as s:
