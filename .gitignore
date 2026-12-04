@@ -9,3 +9,13 @@ node_modules/
 *.jks
 *.p12
 *.mobileprovision
+
+# Backend local data and credentials
+.venv/
+__pycache__/
+.pytest_cache/
+*.db
+*.db-wal
+*.db-shm
+*.sqlite
+*.sqlite3
