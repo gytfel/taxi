@@ -15,7 +15,8 @@ from uuid import UUID, uuid4
 from fastapi import Depends, FastAPI, Header, HTTPException
 from pydantic import BaseModel, Field, model_validator
 from fastapi.exceptions import RequestValidationError
-from fastapi.responses import JSONResponse
+from fastapi.responses import JSONResponse, HTMLResponse
+from sqlalchemy import func
 from threading import Lock
 from collections import deque
 from fastapi import Request
@@ -281,7 +282,7 @@ def create_app(database_url=None, demo_key=None, router=None):
         yield
         engine.dispose()
 
-    app = FastAPI(title="CryptoRide development API", version="0.7.0", lifespan=lifespan)
+    app = FastAPI(title="CryptoRide development API", version="0.8.0", lifespan=lifespan)
 
     def authorized(x_demo_key: str = Header(default="")):
         if not key or not secrets.compare_digest(x_demo_key.encode(),key.encode()):
@@ -484,12 +485,40 @@ def create_app(database_url=None, demo_key=None, router=None):
     def logout(authorization: str=Header(default=""),u: User=Depends(current_user)):
         with Session() as s:
             s.execute(delete(AuthSession).where(AuthSession.token_hash==token_hash(authorization.partition(" ")[2])))
+            if u.role=="driver":
+                s.execute(update(DriverPosition).where(DriverPosition.driver_id==u.id).values(online=0))
             s.commit()
         return {"ok":True}
 
+    def admin_guard(authorization: str=Header(default="")):
+        admin_key=os.getenv("ADMIN_API_KEY","")
+        if len(admin_key)<32:
+            raise HTTPException(503,"Admin is disabled")
+        scheme,_,token=authorization.partition(" ")
+        if scheme.lower()!="bearer" or not secrets.compare_digest(token.encode(),admin_key.encode()):
+            raise HTTPException(401,"Invalid admin credential")
+
+    @app.get("/admin",response_class=HTMLResponse)
+    def admin_page():
+        return HTMLResponse("""<!doctype html><html lang="ru"><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><title>CryptoRide Admin DEMO</title><style>body{font:16px system-ui;max-width:900px;margin:32px auto;padding:16px}input,button{padding:10px;font:inherit}pre{white-space:pre-wrap}table{width:100%;border-collapse:collapse}td,th{padding:9px;border-bottom:1px solid #ccc;text-align:left}</style><h1>CryptoRide — админ-панель DEMO</h1><p>Только чтение. Введите отдельный локальный ключ администратора.</p><input id="key" type="password" placeholder="ADMIN_API_KEY" autocomplete="off"><button id="load">Обновить</button><pre id="stats"></pre><table><thead><tr><th>Заказ</th><th>Статус</th><th>Тариф</th><th>Сумма RUB</th><th>Дата UTC</th></tr></thead><tbody id="rows"></tbody></table><script>
+document.getElementById('load').onclick=async()=>{const stats=document.getElementById('stats'),rows=document.getElementById('rows');rows.replaceChildren();try{const r=await fetch('/v1/admin/overview',{headers:{Authorization:'Bearer '+document.getElementById('key').value},cache:'no-store'});if(!r.ok)throw Error('HTTP '+r.status);const d=await r.json();stats.textContent='Пассажиры: '+d.passengers+'\\nВодители: '+d.drivers+'\\nВодители на линии: '+d.online_drivers+'\\nСтатусы: '+JSON.stringify(d.status_counts)+'\\nДемо-оборот: '+d.demo_turnover_rub+' RUB\\nДемо-комиссия: '+d.demo_fee_rub+' RUB';for(const o of d.orders){const tr=document.createElement('tr');for(const v of [o.id,o.status,o.tariff,o.rub,o.created_at]){const td=document.createElement('td');td.textContent=v;tr.appendChild(td)}rows.appendChild(tr)}}catch(e){stats.textContent=e.message}};
+</script></html>""",headers={"Cache-Control":"no-store","X-Content-Type-Options":"nosniff","Content-Security-Policy":"default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; connect-src 'self'; frame-ancestors 'none'"})
+
+    @app.get("/v1/admin/overview",dependencies=[Depends(admin_guard)])
+    def admin_overview():
+        with Session() as s:
+            counts=dict(s.execute(select(Order.status,func.count()).group_by(Order.status)).all())
+            total=s.execute(select(func.coalesce(func.sum(Order.rub),0),func.coalesce(func.sum(Order.fee),0)).where(Order.status=="completed")).one()
+            rows=s.scalars(select(Order).order_by(Order.created_at.desc()).limit(100))
+            return {"passengers":s.scalar(select(func.count()).select_from(User).where(User.role=="passenger")),
+                    "drivers":s.scalar(select(func.count()).select_from(User).where(User.role=="driver")),
+                    "online_drivers":s.scalar(select(func.count()).select_from(DriverPosition).where(DriverPosition.online==1,DriverPosition.updated>=int(time.time())-45)),
+                    "status_counts":counts,"demo_turnover_rub":total[0],"demo_fee_rub":total[1],
+                    "orders":[{"id":o.id,"status":o.status,"tariff":TARIFFS[o.tariff_id][0],"rub":o.rub,"created_at":o.created_at} for o in rows],"demo":True}
+
     @app.get("/health")
     def health():
-        return {"ok":True,"mode":"demo","version":"0.7.0"}
+        return {"ok":True,"mode":"demo","version":"0.8.0"}
 
     @app.get("/v1/catalog",dependencies=[Depends(authorized)])
     def catalog():
