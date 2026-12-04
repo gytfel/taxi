@@ -13,3 +13,5 @@ jobs:
         with:
           node-version: "22"
       - run: node --test pricing.test.cjs location.test.cjs geocoder.test.cjs
+      - run: npm install --no-save --package-lock=false --ignore-scripts @babel/parser@7
+      - run: node -e "const fs=require('fs'),p=require('@babel/parser');for(const f of ['App.js','DriverApp.js','usePassengerLocation.js']){p.parse(fs.readFileSync(f,'utf8'),{sourceType:'module',plugins:['jsx']});console.log(f+' syntax OK')}"
