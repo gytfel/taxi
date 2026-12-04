@@ -5,7 +5,7 @@ function parseFeatures(data){
   const features=Array.isArray(data?.features)?data.features:[];
   const result=[];
   for(const f of features){
-    if(f?.geometry?.type!=='Point')continue;
+    if(f?.geometry?.type!=='Point'||!Array.isArray(f.geometry.coordinates))continue;
     const [longitude,latitude]=f.geometry.coordinates||[];
     const p=f.properties||{};
     const street=[p.street,p.housenumber].filter(Boolean).join(' ');
