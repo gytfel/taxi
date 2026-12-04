@@ -145,3 +145,56 @@ def test_custom_points(client):
         assert client.post("/v1/quote",json=bad).status_code==422
     old=create(client)
     assert old["pickup"]["name"]==old["from"] and old["from_id"]==0
+
+def test_road_quote(tmp_path):
+    def router(p,d):
+        return 12.34,25,[{"latitude":p.latitude,"longitude":p.longitude},{"latitude":d.latitude,"longitude":d.longitude}]
+    with TestClient(create_app(f"sqlite:///{tmp_path/'road.db'}",KEY,router=router)) as c:
+        c.headers.update(account(c))
+        body=payload()
+        q=c.post("/v1/road-quote",json=body).json()
+        assert q["km"]==12.3 and q["minutes"]==25 and q["source"]=="osrm"
+        p={**body,"quote_id":q["quote_id"]}
+        o=create(c,p)
+        assert o["rub"]==q["rub"] and o["route"]["geometry"]==q["geometry"]
+        assert create(c,p)["id"]==o["id"]
+        assert c.post("/v1/orders",json={**p,"request_id":str(uuid4()),"tariff":1}).status_code==409
+        other=account(c,"road-other@example.test")
+        assert c.post("/v1/orders",headers=other,json={**p,"request_id":str(uuid4())}).status_code==409
+
+def test_dispatch_and_tracking(client):
+    passenger=dict(client.headers)
+    near=account(client,"near@example.test","driver")
+    far=account(client,"far@example.test","driver")
+    assert client.post("/v1/driver/position",headers=near,json={"latitude":55.754,"longitude":37.621}).status_code==200
+    assert client.post("/v1/driver/position",headers=far,json={"latitude":55.78,"longitude":37.65}).status_code==200
+    o=create(client,payload(dispatch=True))
+    assert o["dispatch"] and o["status"]=="searching"
+    assert client.post("/v1/driver/match",headers=far).json() is None
+    r=client.post("/v1/driver/match",headers=near)
+    assert r.status_code==200,r.text
+    assigned=r.json()
+    assert assigned["id"]==o["id"] and assigned["status"]=="assigned"
+    assert client.post("/v1/driver/match",headers=near).json()["id"]==o["id"]
+    assert client.get(f"/v1/orders/{o['id']}").json()["driver_position"]["latitude"]==55.754
+    assert change(client,assigned).status_code==403
+    path=f"/v1/driver/orders/{o['id']}/transition"
+    assert client.post(path,headers=far,json={"expected_step":1,"action":"advance"}).status_code==404
+    assert client.post(path,headers=near,json={"expected_step":1,"action":"advance"}).json()["status"]=="in_progress"
+    assert client.post(path,headers=near,json={"expected_step":2,"action":"advance"}).json()["status"]=="completed"
+    assert client.get("/v1/driver/current",headers=near).json() is None
+    assert client.get("/v1/driver/history",headers=near).json()[0]["id"]==o["id"]
+    assert client.get(f"/v1/orders/{o['id']}").json()["driver_position"] is None
+
+def test_dispatch_cancellation_and_offline(client):
+    d=account(client,"offline@example.test","driver")
+    assert client.post("/v1/driver/match",headers=d).status_code==409
+    client.post("/v1/driver/position",headers=d,json={"latitude":55.754,"longitude":37.621})
+    o=create(client,payload(dispatch=True))
+    a=client.post("/v1/driver/match",headers=d).json()
+    assert a["id"]==o["id"]
+    client.post("/v1/driver/offline",headers=d)
+    assert client.get(f"/v1/orders/{o['id']}").json()["driver_position"] is None
+    assert change(client,a,"cancel").json()["status"]=="cancelled"
+    assert client.get("/v1/driver/current",headers=d).json() is None
+    assert client.get("/v1/driver/history",headers=d).json()==[]
