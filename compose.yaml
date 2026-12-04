@@ -19,6 +19,7 @@ services:
         condition: service_healthy
     environment:
       DATABASE_URL: postgresql+psycopg://taxi:${POSTGRES_PASSWORD}@db:5432/taxi
+      ADMIN_API_KEY: ${ADMIN_API_KEY:-}
       OSRM_URL: ${OSRM_URL:-}
       DEMO_API_KEY: ${DEMO_API_KEY:?Set DEMO_API_KEY in .env}
     ports:
